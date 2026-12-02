@@ -1,0 +1,15 @@
+<?php
+require __DIR__.'/config/bootstrap.php';require __DIR__.'/config/database.php';
+if(!empty($_SESSION['user_id'])){header('Location: index.php');exit;}
+$register=(int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn()===0;
+$error='';
+if($_SERVER['REQUEST_METHOD']==='POST'){
+ verifyCsrf();$email=strtolower(trim($_POST['email']??''));$password=$_POST['password']??'';
+ if($register){
+  $name=trim($_POST['name']??'');
+  if(!$name||strlen($name)>80||!filter_var($email,FILTER_VALIDATE_EMAIL)||strlen($email)>190||strlen($password)<8||strlen($password)>72||$password!==($_POST['confirm']??'')){$error='Enter a valid name and email, matching passwords of 8–72 bytes.';}
+  else { $lock=$pdo->query("SELECT GET_LOCK('pawsense_owner_setup',5)")->fetchColumn(); if(!$lock){$error='Setup busy. Try again.';}else{try{$pdo->beginTransaction();if((int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn()!==0){throw new RuntimeException('Owner already created.');}$pdo->prepare('INSERT INTO users(name,email,password_hash) VALUES(?,?,?)')->execute([$name,$email,password_hash($password,PASSWORD_DEFAULT)]);$id=(int)$pdo->lastInsertId();$pdo->prepare('UPDATE pets SET user_id=? WHERE user_id IS NULL')->execute([$id]);$pdo->commit();session_regenerate_id(true);$_SESSION['user_id']=$id;$_SESSION['name']=$name;header('Location: index.php');}catch(Throwable $ex){if($pdo->inTransaction())$pdo->rollBack();$error='Could not create owner. Reload and try signing in.';}finally{$pdo->query("SELECT RELEASE_LOCK('pawsense_owner_setup')");}if(!$error)exit;}}
+ }else{ $s=$pdo->prepare('SELECT * FROM users WHERE email=?');$s->execute([$email]);$u=$s->fetch();if($u&&password_verify($password,$u['password_hash'])){session_regenerate_id(true);$_SESSION['user_id']=$u['id'];$_SESSION['name']=$u['name'];header('Location: index.php');exit;}$error='Incorrect email or password.'; }
+}
+?>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PawSense · Account</title><link rel="stylesheet" href="assets/style.css"></head><body class="auth"><section class="panel authcard"><div class="brand">🐾 PawSense</div><p class="eyebrow">SMART PET CARE STATION</p><h1><?=$register?'Create owner account':'Welcome back'?></h1><p><?=$register?'First-time setup: your existing pet profiles will be linked to this account.':'Sign in to manage your pet care station.'?></p><?php if($error):?><p class="error"><?=e($error)?></p><?php endif;?><form method="post"><input type="hidden" name="csrf" value="<?=e($_SESSION['csrf'])?>"><?php if($register):?><label>Full name<input name="name" required maxlength="80"></label><?php endif;?><label>Email<input type="email" name="email" required maxlength="190"></label><label>Password<input type="password" name="password" required></label><?php if($register):?><label>Confirm password<input type="password" name="confirm" required></label><?php endif;?><button><?=$register?'Create account':'Sign in'?></button></form></section></body></html>

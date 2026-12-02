@@ -1,4 +1,5 @@
-
+#include <WiFi.h>
+#include <WebServer.h>
 #include <ESP32Servo.h>
 
 // =====================================
@@ -13,6 +14,14 @@
 #define FLOAT_PIN 17
 
 Servo feederServo;
+WebServer server(80);
+const char* ssid = "Bense";
+const char* password = "PLDTbro1821";
+const char* apiUser = "pawsense";
+const char* apiPassword = "STEAMpass";
+bool wifiReported = false;
+String lastFeedResult = "NONE";
+String feedingMessage = "System initialized";
 
 // =====================================
 // SENSOR CONFIGURATION
@@ -43,9 +52,6 @@ const int SERVO_STOP = 1500;
 // Rotate for 2 seconds
 const unsigned long DISPENSE_TIME = 2000;
 
-// Testing cooldown: 30 seconds
-const unsigned long FEED_COOLDOWN = 30000;
-
 // Sensor reading interval: 1 second
 const unsigned long SENSOR_INTERVAL = 1000;
 
@@ -66,11 +72,9 @@ bool manualFeedRequested = false;
 // =====================================
 
 unsigned long lastSensorTime = 0;
-unsigned long lastFeedTime = 0;
 unsigned long dispenseStartTime = 0;
 
 bool isDispensing = false;
-bool hasFed = false;
 bool bowlEmpty = false;
 bool waterLow = false;
 bool bowlArmed = true;
@@ -146,7 +150,7 @@ String getFoodStatus(float dist) {
   }
 
   else if (dist < EMPTY_THRESHOLD) {
-    return "LOW - NEARLY EMPTY";
+    return "NEARLY EMPTY";
   }
 
   else {
@@ -161,11 +165,11 @@ String getFoodStatus(float dist) {
 String getWaterStatus() {
 
   if (!waterReadingValid) {
-    return "CHECKING WATER LEVEL";
+    return "CHECKING";
   }
 
   if (waterLow) {
-    return "LOW - REFILL WATER";
+    return "LOW";
   }
 
   return "SUFFICIENT";
@@ -239,24 +243,11 @@ void readSensors() {
 }
 
 // =====================================
-// CHECK FEEDING COOLDOWN
-// =====================================
-
-bool cooldownFinished() {
-
-  if (!hasFed) {
-    return true;
-  }
-
-  return millis() - lastFeedTime
-         >= FEED_COOLDOWN;
-}
-
-// =====================================
 // START FOOD DISPENSING
 // =====================================
 
 void startDispensing(String feedingType) {
+  bool manual = feedingType == "MANUAL - WEB APP";
 
   // Prevent overlapping operations
   if (isDispensing) {
@@ -284,7 +275,7 @@ void startDispensing(String feedingType) {
   }
 
   // Confirm empty food bowl
-  if (!bowlEmpty || emptyReadings < 3) {
+  if (!manual && (!bowlEmpty || emptyReadings < 3)) {
 
     Serial.println(
       "BLOCKED: Bowl is not confirmed empty."
@@ -294,20 +285,10 @@ void startDispensing(String feedingType) {
   }
 
   // Prevent repeated feeding
-  if (!bowlArmed) {
+  if (!manual && !bowlArmed) {
 
     Serial.println(
       "BLOCKED: Check food bowl or mechanism."
-    );
-
-    return;
-  }
-
-  // Check feeding cooldown
-  if (!cooldownFinished()) {
-
-    Serial.println(
-      "BLOCKED: Feeding cooldown active."
     );
 
     return;
@@ -318,6 +299,8 @@ void startDispensing(String feedingType) {
   // ===================================
 
   lastFeedingType = feedingType;
+  lastFeedResult = "IN_PROGRESS";
+  feedingMessage = "Dispensing food";
 
   Serial.println("======================");
 
@@ -357,11 +340,10 @@ void stopDispensing() {
   feederServo.writeMicroseconds(SERVO_STOP);
 
   isDispensing = false;
-  hasFed = true;
-
-  lastFeedTime = millis();
 
   feedingCount++;
+  lastFeedResult = "COMPLETED";
+  feedingMessage = "Dispensing cycle completed";
 
   Serial.println("======================");
   Serial.println("STOP");
@@ -384,7 +366,7 @@ void handleFeeding() {
   }
 
   // AUTOMATIC MODE
-  if (automaticMode) {
+  if (automaticMode && WiFi.status() == WL_CONNECTED) {
 
     manualFeedRequested = false;
 
@@ -395,10 +377,12 @@ void handleFeeding() {
     if (bowlEmpty &&
         emptyReadings >= 3 &&
         foodAvailable &&
-        bowlArmed &&
-        cooldownFinished()) {
+        bowlArmed) {
 
-      startDispensing("AUTOMATIC");
+      distance = getDistance();
+      if (digitalRead(IR_PIN) == BOWL_EMPTY_STATE) {
+        startDispensing("AUTOMATIC");
+      }
     }
   }
 
@@ -421,6 +405,22 @@ void handleFeeding() {
 // =====================================
 
 void displayStatus() {
+
+  // Show Wi-Fi connection and IP with every sensor report
+  Serial.println("----------------------------");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi Status: CONNECTED");
+    Serial.print("ESP32 IP Address: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Status URL: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/api/status");
+  } else {
+    Serial.println("WiFi Status: DISCONNECTED");
+    Serial.print("WiFi Status Code: ");
+    Serial.println((int)WiFi.status());
+  }
+
 
   String foodStatus = getFoodStatus(distance);
 
@@ -537,22 +537,6 @@ void displayStatus() {
     );
   }
 
-  // Feeding cooldown
-  if (!cooldownFinished()) {
-
-    unsigned long elapsed =
-        millis() - lastFeedTime;
-
-    unsigned long remaining =
-        elapsed < FEED_COOLDOWN
-        ? (FEED_COOLDOWN - elapsed + 999) / 1000
-        : 0;
-
-    Serial.print("Feeding Cooldown: ");
-    Serial.print(remaining);
-    Serial.println(" seconds");
-  }
-
   if (!automaticMode) {
 
     Serial.println(
@@ -566,6 +550,102 @@ void displayStatus() {
 // =====================================
 // SETUP
 // =====================================
+
+
+// Web application API
+String feedCheck(bool manual) {
+  if (isDispensing) return "Servo is busy";
+  if (distance < 0) return "Ultrasonic sensor error";
+  if (distance >= EMPTY_THRESHOLD) return "Food storage is empty";
+  if (!manual && (!bowlEmpty || emptyReadings < 3 || digitalRead(IR_PIN) != BOWL_EMPTY_STATE))
+    return "Food bowl is not confirmed empty";
+  if (!manual && !bowlArmed) return "Check previous dispensing cycle";
+  return "READY";
+}
+
+bool authorized() {
+  if (server.authenticate(apiUser, apiPassword)) return true;
+  server.requestAuthentication();
+  return false;
+}
+
+void reply(int code, bool ok, String message) {
+  server.sendHeader("Cache-Control", "no-store");
+  String json = "{\"success\":";
+  json += ok ? "true" : "false";
+  json += ",\"message\":\"" + message + "\"}";
+  server.send(code, "application/json", json);
+}
+
+void statusAPI() {
+  if (!authorized()) return;
+  String json = "{\"device\":\"PawSense\",\"online\":true";
+  json += String(",\"bowl_status\":\"") + (bowlEmpty ? "EMPTY" : "HAS FOOD") + "\"";
+  json += String(",\"bowl_empty\":") + (bowlEmpty ? "true" : "false");
+  json += String(",\"food_distance\":") + (distance < 0 ? String("null") : String(distance, 2));
+  json += ",\"food_status\":\"" + getFoodStatus(distance) + "\"";
+  json += ",\"water_status\":\"" + getWaterStatus() + "\"";
+  json += ",\"float_state\":" + String(digitalRead(FLOAT_PIN));
+  json += String(",\"servo_status\":\"") + (isDispensing ? "DISPENSING" : "STOPPED") + "\"";
+  json += String(",\"feeding_mode\":\"") + (automaticMode ? "AUTOMATIC" : "MANUAL") + "\"";
+  json += String(",\"automatic_mode\":") + (automaticMode ? "true" : "false");
+  json += ",\"feeding_count\":" + String(feedingCount);
+  json += ",\"last_feeding_type\":\"" + lastFeedingType + "\"";
+  json += ",\"last_feed_result\":\"" + lastFeedResult + "\"";
+  json += ",\"cooldown_remaining\":" + String(0);
+  json += String(",\"can_feed\":") + (feedCheck(true) == "READY" ? "true" : "false");
+  json += ",\"feed_reason\":\"" + feedCheck(true) + "\"";
+  json += ",\"message\":\"" + feedingMessage + "\"}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+
+void setupAPI() {
+  server.on("/", HTTP_GET, [](){ if (authorized()) server.send(200, "text/plain", "PawSense API running"); });
+  server.on("/api/status", HTTP_GET, statusAPI);
+  server.on("/api/feed", HTTP_POST, [](){
+    if (!authorized()) return;
+    
+    distance = getDistance();
+    String condition = feedCheck(true);
+    if (condition != "READY" || manualFeedRequested) {
+      reply(409, false, manualFeedRequested ? String("Command already pending") : condition); return;
+    }
+    automaticMode = false;
+    manualFeedRequested = true;
+    reply(202, true, "Manual feeding request accepted; automatic mode disabled");
+  });
+  server.on("/api/mode", HTTP_POST, [](){
+    if (!authorized()) return;
+    String mode = server.arg("mode");
+    if (mode != "automatic" && mode != "manual") { reply(400, false, "Invalid mode"); return; }
+    automaticMode = mode == "automatic";
+    manualFeedRequested = false;
+    reply(200, true, automaticMode ? "Automatic feeding enabled" : "Manual feeding enabled");
+  });
+  server.on("/api/stop", HTTP_POST, [](){
+    if (!authorized()) return;
+    automaticMode = false;
+    manualFeedRequested = false;
+    feederServo.writeMicroseconds(SERVO_STOP);
+    reply(200, true, "Automatic feeding disabled; servo stopped");
+  });
+  server.begin();
+}
+
+void maintainWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiReported) {
+      wifiReported = true;
+      Serial.print("ESP32 IP Address: "); Serial.println(WiFi.localIP());
+      Serial.print("Status URL: http://"); Serial.print(WiFi.localIP()); Serial.println("/api/status");
+    }
+  } else {
+    wifiReported = false;
+    automaticMode = false;
+    manualFeedRequested = false;
+  }
+}
 
 void setup() {
 
@@ -605,6 +685,11 @@ void setup() {
   Serial.println("Float Switch: GPIO 17");
 
   Serial.println("Water Monitoring: ENABLED");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+  Serial.println("Connecting to WiFi...");
+  setupAPI();
 
   Serial.println("============================");
 }
@@ -631,6 +716,8 @@ void loop() {
     return;
   }
 
+  maintainWiFi();
+
   // Read sensors every second
   if (currentTime - lastSensorTime
       >= SENSOR_INTERVAL) {
@@ -643,7 +730,19 @@ void loop() {
     // Display current conditions
     displayStatus();
 
-    // Process automatic/manual feeding
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    server.handleClient();
+    if (manualFeedRequested) {
+      distance = getDistance();
+      String condition = feedCheck(true);
+      if (condition != "READY") {
+        manualFeedRequested = false;
+        lastFeedResult = "BLOCKED";
+        feedingMessage = condition;
+      }
+    }
     handleFeeding();
   }
 }
+

@@ -1,12 +1,15 @@
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESP32Servo.h>
 
 // =====================================
 // PAWSENSE SMART PET CARE STATION
+// WITH AUTOMATIC FEEDING RETRY
 // =====================================
 
 // PIN CONFIGURATION
+
 #define IR_PIN 23
 #define TRIG_PIN 22
 #define ECHO_PIN 21
@@ -15,13 +18,16 @@
 
 Servo feederServo;
 WebServer server(80);
+
+// =====================================
+// WIFI AND API CONFIGURATION
+// =====================================
+
 const char* ssid = "Bense";
 const char* password = "PLDTbro1821";
+
 const char* apiUser = "pawsense";
 const char* apiPassword = "STEAMpass";
-bool wifiReported = false;
-String lastFeedResult = "NONE";
-String feedingMessage = "System initialized";
 
 // =====================================
 // SENSOR CONFIGURATION
@@ -33,7 +39,8 @@ const int BOWL_EMPTY_STATE = HIGH;
 // Float switch polarity
 const int WATER_LOW_STATE = HIGH;
 
-// Ultrasonic thresholds (cm)
+// Ultrasonic thresholds in centimeters
+
 const float FULL_THRESHOLD = 5.0;
 const float MODERATE_THRESHOLD = 7.0;
 const float LOW_THRESHOLD = 9.0;
@@ -52,46 +59,59 @@ const int SERVO_STOP = 1500;
 // Rotate for 2 seconds
 const unsigned long DISPENSE_TIME = 2000;
 
-// Sensor reading interval: 1 second
+// Wait for food to settle
+const unsigned long SETTLE_TIME = 1500;
+
+// Sensor reading interval
 const unsigned long SENSOR_INTERVAL = 1000;
 
-// =====================================
-// FEEDING MODE
-// =====================================
-
-// false = Manual through future web app
-// true  = Automatic sensor-based feeding
-
-bool automaticMode = false;
-
-// Future web application command
-bool manualFeedRequested = false;
+// Maximum automatic dispensing attempts
+const int MAX_FEED_ATTEMPTS = 3;
 
 // =====================================
 // SYSTEM VARIABLES
 // =====================================
 
-unsigned long lastSensorTime = 0;
-unsigned long dispenseStartTime = 0;
+bool automaticMode = false;
+bool manualFeedRequested = false;
 
 bool isDispensing = false;
+bool waitingForFood = false;
+bool currentCycleAutomatic = false;
+
 bool bowlEmpty = false;
 bool waterLow = false;
-bool bowlArmed = true;
+bool waterReadingValid = false;
+bool wifiReported = false;
+
+bool feedingFault = false;
 
 float distance = -1;
 
 int feedingCount = 0;
+int feedAttempts = 0;
+
 int emptyReadings = 0;
 int fullReadings = 0;
 
 // Float switch filtering
+
 int lastFloatState = -1;
 int floatStableReadings = 0;
 
-bool waterReadingValid = false;
+// System timers
+
+unsigned long lastSensorTime = 0;
+unsigned long dispenseStartTime = 0;
+unsigned long settleStartTime = 0;
+unsigned long lastWiFiAttempt = 0;
+
+// System messages
 
 String lastFeedingType = "NONE";
+String lastFeedResult = "NONE";
+String feedingMessage = "System initialized";
+String feedingAlert = "";
 
 // =====================================
 // ULTRASONIC SENSOR
@@ -110,7 +130,8 @@ float getDistance() {
   unsigned long duration =
       pulseIn(ECHO_PIN, HIGH, 30000);
 
-  // No ultrasonic response
+  // Invalid ultrasonic reading
+
   if (duration == 0) {
     return -1;
   }
@@ -118,9 +139,9 @@ float getDistance() {
   float measuredDistance =
       duration * 0.0343 / 2.0;
 
-  // Invalid measurement
   if (measuredDistance < 2 ||
       measuredDistance > 400) {
+
     return -1;
   }
 
@@ -134,28 +155,39 @@ float getDistance() {
 String getFoodStatus(float dist) {
 
   if (dist < 0) {
+
     return "SENSOR ERROR";
-  }
 
-  if (dist <= FULL_THRESHOLD) {
+  } else if (dist <= FULL_THRESHOLD) {
+
     return "FULL";
-  }
 
-  else if (dist <= MODERATE_THRESHOLD) {
+  } else if (dist <= MODERATE_THRESHOLD) {
+
     return "MODERATE";
-  }
 
-  else if (dist <= LOW_THRESHOLD) {
+  } else if (dist <= LOW_THRESHOLD) {
+
     return "LOW";
-  }
 
-  else if (dist < EMPTY_THRESHOLD) {
+  } else if (dist < EMPTY_THRESHOLD) {
+
     return "NEARLY EMPTY";
-  }
 
-  else {
+  } else {
+
     return "EMPTY";
   }
+}
+
+// =====================================
+// CHECK FOOD AVAILABILITY
+// =====================================
+
+bool foodAvailable() {
+
+  return distance >= 2 &&
+         distance < EMPTY_THRESHOLD;
 }
 
 // =====================================
@@ -176,27 +208,41 @@ String getWaterStatus() {
 }
 
 // =====================================
+// RESET FEEDING FAULT
+// =====================================
+
+void resetFeedingFault() {
+
+  feedAttempts = 0;
+  feedingFault = false;
+  feedingAlert = "";
+}
+
+// =====================================
 // READ ALL SENSORS
 // =====================================
 
 void readSensors() {
 
-  // IR food bowl sensor
+  // IR FOOD BOWL SENSOR
+
   int irState = digitalRead(IR_PIN);
 
   bowlEmpty =
       (irState == BOWL_EMPTY_STATE);
 
-  // Ultrasonic food storage
+  // ULTRASONIC FOOD STORAGE SENSOR
+
   distance = getDistance();
 
-  // Float switch water level
+  // FLOAT SWITCH WATER SENSOR
+
   int floatState = digitalRead(FLOAT_PIN);
 
-  // Confirm float state for 3 readings
   if (floatState == lastFloatState) {
 
     if (floatStableReadings < 3) {
+
       floatStableReadings++;
     }
 
@@ -221,6 +267,7 @@ void readSensors() {
   if (bowlEmpty) {
 
     if (emptyReadings < 3) {
+
       emptyReadings++;
     }
 
@@ -231,196 +278,457 @@ void readSensors() {
     emptyReadings = 0;
 
     if (fullReadings < 3) {
+
       fullReadings++;
     }
 
-    // Allow next automatic feeding only
-    // after food has been detected
-    if (fullReadings >= 3) {
-      bowlArmed = true;
+    // Food detected for 3 readings.
+    // Clear fault after the problem is resolved.
+
+    if (fullReadings >= 3 &&
+        !waitingForFood &&
+        !isDispensing) {
+
+      if (feedingFault) {
+
+        Serial.println(
+          "Feeding fault cleared. Food detected."
+        );
+
+        feedingMessage =
+            "Food detected. Feeding fault cleared.";
+      }
+
+      resetFeedingFault();
     }
   }
 }
 
 // =====================================
-// START FOOD DISPENSING
+// CHECK MANUAL FEEDING CONDITIONS
 // =====================================
 
-void startDispensing(String feedingType) {
-  bool manual = feedingType == "MANUAL - WEB APP";
+String manualFeedCheck() {
 
-  // Prevent overlapping operations
   if (isDispensing) {
-    return;
+
+    return "Servo is busy";
   }
 
-  // Check ultrasonic sensor
+  if (waitingForFood) {
+
+    return "Checking previous dispensing attempt";
+  }
+
   if (distance < 0) {
 
-    Serial.println(
-      "BLOCKED: Ultrasonic sensor error."
-    );
-
-    return;
+    return "Ultrasonic sensor error";
   }
 
-  // Check food storage
-  if (distance >= EMPTY_THRESHOLD) {
+  if (!foodAvailable()) {
 
-    Serial.println(
-      "BLOCKED: Food storage is empty."
-    );
-
-    return;
+    return "Food storage is empty";
   }
 
-  // Confirm empty food bowl
-  if (!manual && (!bowlEmpty || emptyReadings < 3)) {
+  // Manual feeding does not require
+  // an empty food bowl.
 
-    Serial.println(
-      "BLOCKED: Bowl is not confirmed empty."
-    );
+  return "READY";
+}
 
-    return;
+// =====================================
+// CHECK AUTOMATIC FEEDING CONDITIONS
+// =====================================
+
+String automaticFeedCheck() {
+
+  String condition = manualFeedCheck();
+
+  if (condition != "READY") {
+
+    return condition;
   }
 
-  // Prevent repeated feeding
-  if (!manual && !bowlArmed) {
+  if (feedingFault) {
 
-    Serial.println(
-      "BLOCKED: Check food bowl or mechanism."
-    );
+    return "Feeding fault detected. Check dispenser";
+  }
 
-    return;
+  if (feedAttempts >= MAX_FEED_ATTEMPTS) {
+
+    return "Maximum feeding attempts reached";
+  }
+
+  if (!bowlEmpty ||
+      emptyReadings < 3 ||
+      digitalRead(IR_PIN) != BOWL_EMPTY_STATE) {
+
+    return "Food bowl is not confirmed empty";
+  }
+
+  return "READY";
+}
+
+// =====================================
+// GENERATE FEEDING FAILURE ALERT
+// =====================================
+
+void triggerFeedingFault(String message) {
+
+  feedingFault = true;
+
+  automaticMode = false;
+  manualFeedRequested = false;
+  waitingForFood = false;
+
+  feederServo.writeMicroseconds(SERVO_STOP);
+
+  isDispensing = false;
+
+  feedingAlert = message;
+  feedingMessage = message;
+
+  lastFeedResult = "FAILED";
+
+  Serial.println("============================");
+  Serial.println("CRITICAL FEEDING ALERT");
+  Serial.println(feedingAlert);
+
+  Serial.print("Total automatic attempts: ");
+  Serial.println(feedAttempts);
+
+  Serial.println("Automatic feeding disabled.");
+  Serial.println("Check dispensing mechanism.");
+  Serial.println("============================");
+}
+
+// =====================================
+// START DISPENSING
+// =====================================
+
+bool startDispensing(bool automaticRequest) {
+
+  if (isDispensing || waitingForFood) {
+
+    return false;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    return false;
+  }
+
+  // Get a fresh ultrasonic reading
+
+  distance = getDistance();
+
+  String condition;
+
+  if (automaticRequest) {
+
+    condition = automaticFeedCheck();
+
+  } else {
+
+    condition = manualFeedCheck();
+  }
+
+  if (condition != "READY") {
+
+    feedingMessage = condition;
+    lastFeedResult = "BLOCKED";
+
+    Serial.print("Feeding blocked: ");
+    Serial.println(condition);
+
+    return false;
   }
 
   // ===================================
-  // ALL FEEDING REQUIREMENTS MET
+  // FEEDING TYPE
   // ===================================
 
-  lastFeedingType = feedingType;
+  currentCycleAutomatic = automaticRequest;
+
+  if (automaticRequest) {
+
+    feedAttempts++;
+
+    lastFeedingType = "AUTOMATIC";
+
+    feedingMessage =
+        "Automatic feeding attempt " +
+        String(feedAttempts) +
+        " of " +
+        String(MAX_FEED_ATTEMPTS);
+
+  } else {
+
+    lastFeedingType = "MANUAL - WEB APP";
+
+    feedingMessage = "Manual food dispensing";
+  }
+
   lastFeedResult = "IN_PROGRESS";
-  feedingMessage = "Dispensing food";
 
-  Serial.println("======================");
+  // Reset bowl confirmation counters
 
-  Serial.print("Feeding Type: ");
-  Serial.println(feedingType);
+  emptyReadings = 0;
+  fullReadings = 0;
 
-  Serial.println(
-    "All feeding requirements met."
-  );
-
-  Serial.println(
-    "Turning LEFT at MAXIMUM speed"
-  );
-
-  // Rotate servo counterclockwise
-  feederServo.writeMicroseconds(SERVO_LEFT);
+  // Start servo
 
   dispenseStartTime = millis();
 
   isDispensing = true;
-  bowlArmed = false;
 
-  // Reset bowl confirmation counters
-  emptyReadings = 0;
-  fullReadings = 0;
+  feederServo.writeMicroseconds(SERVO_LEFT);
 
-  Serial.println("======================");
+  Serial.println("============================");
+
+  Serial.print("Feeding Type: ");
+  Serial.println(lastFeedingType);
+
+  if (automaticRequest) {
+
+    Serial.print("Feeding attempt: ");
+    Serial.print(feedAttempts);
+    Serial.print("/");
+    Serial.println(MAX_FEED_ATTEMPTS);
+  }
+
+  Serial.println("Turning LEFT at MAXIMUM speed");
+  Serial.println("============================");
+
+  return true;
 }
 
 // =====================================
-// STOP FOOD DISPENSING
+// STOP DISPENSING
 // =====================================
 
 void stopDispensing() {
 
-  // Neutral stop
   feederServo.writeMicroseconds(SERVO_STOP);
 
   isDispensing = false;
 
   feedingCount++;
-  lastFeedResult = "COMPLETED";
-  feedingMessage = "Dispensing cycle completed";
 
-  Serial.println("======================");
+  lastFeedResult = "COMPLETED";
+
+  Serial.println("============================");
   Serial.println("STOP");
   Serial.println("Dispensing cycle completed.");
 
-  Serial.print("Total Feeding Cycles: ");
+  Serial.print("Total dispensing cycles: ");
   Serial.println(feedingCount);
 
-  Serial.println("======================");
+  // Automatic mode must check the bowl
+  // after each dispensing attempt.
+
+  if (currentCycleAutomatic) {
+
+    waitingForFood = true;
+
+    settleStartTime = millis();
+
+    emptyReadings = 0;
+    fullReadings = 0;
+
+    feedingMessage =
+        "Checking food bowl after attempt " +
+        String(feedAttempts);
+
+    Serial.println("Waiting for food to settle...");
+
+  } else {
+
+    // Manual dispensing is one portion only.
+
+    waitingForFood = false;
+
+    feedingMessage =
+        "Manual dispensing cycle completed.";
+  }
+
+  Serial.println("============================");
 }
 
 // =====================================
-// AUTOMATIC AND MANUAL FEEDING LOGIC
+// CHECK FOOD BOWL AFTER DISPENSING
+// =====================================
+
+void checkAfterDispensing() {
+
+  if (!waitingForFood) {
+
+    return;
+  }
+
+  // Wait for the food to settle
+
+  if (millis() - settleStartTime < SETTLE_TIME) {
+
+    return;
+  }
+
+  // Wait for 3 stable IR readings
+  // taken after the settling period.
+
+  if (emptyReadings < 3 && fullReadings < 3) {
+
+    return;
+  }
+
+  // ===================================
+  // FOOD SUCCESSFULLY DETECTED
+  // ===================================
+
+  if (!bowlEmpty && fullReadings >= 3) {
+
+    Serial.println("============================");
+    Serial.println("FEEDING SUCCESSFUL");
+    Serial.println("Food detected in the bowl.");
+
+    Serial.print("Attempts required: ");
+    Serial.println(feedAttempts);
+
+    Serial.println("============================");
+
+    waitingForFood = false;
+
+    resetFeedingFault();
+
+    lastFeedResult = "SUCCESS";
+
+    feedingMessage =
+        "Food successfully detected in bowl.";
+
+    return;
+  }
+
+  // ===================================
+  // FOOD BOWL STILL EMPTY
+  // ===================================
+
+  if (bowlEmpty && emptyReadings >= 3) {
+
+    waitingForFood = false;
+
+    Serial.println("Food bowl is still empty.");
+
+    // Maximum of three attempts reached
+
+    if (feedAttempts >= MAX_FEED_ATTEMPTS) {
+
+      triggerFeedingFault(
+        "Feeding failed after 3 attempts. "
+        "Check dispenser or IR sensor."
+      );
+
+      return;
+    }
+
+    // Check food storage before retry
+
+    distance = getDistance();
+
+    if (distance < 0) {
+
+      triggerFeedingFault(
+        "Feeding stopped: Ultrasonic sensor error."
+      );
+
+      return;
+    }
+
+    if (!foodAvailable()) {
+
+      triggerFeedingFault(
+        "Feeding stopped: Refill food storage."
+      );
+
+      return;
+    }
+
+    // Retry automatically
+
+    if (automaticMode &&
+        WiFi.status() == WL_CONNECTED) {
+
+      feedingMessage =
+          "Food bowl still empty. Retrying feeding.";
+
+      Serial.print("Starting next attempt: ");
+      Serial.println(feedAttempts + 1);
+
+      // handleFeeding() will start
+      // the next dispensing cycle.
+    }
+  }
+}
+
+// =====================================
+// HANDLE AUTOMATIC AND MANUAL FEEDING
 // =====================================
 
 void handleFeeding() {
 
-  if (isDispensing) {
+  if (isDispensing || waitingForFood) {
+
     return;
   }
 
-  // AUTOMATIC MODE
-  if (automaticMode && WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() != WL_CONNECTED) {
+
+    return;
+  }
+
+  // ===================================
+  // MANUAL FEEDING
+  // ===================================
+
+  if (manualFeedRequested) {
 
     manualFeedRequested = false;
 
-    bool foodAvailable =
-        distance >= 0 &&
-        distance < EMPTY_THRESHOLD;
+    automaticMode = false;
 
-    if (bowlEmpty &&
-        emptyReadings >= 3 &&
-        foodAvailable &&
-        bowlArmed) {
+    startDispensing(false);
 
-      distance = getDistance();
-      if (digitalRead(IR_PIN) == BOWL_EMPTY_STATE) {
-        startDispensing("AUTOMATIC");
-      }
-    }
+    return;
   }
 
-  // MANUAL MODE
-  // Future web application control
-  else {
+  // ===================================
+  // AUTOMATIC FEEDING
+  // ===================================
 
-    if (manualFeedRequested) {
+  if (automaticMode && !feedingFault) {
 
-      // Consume command only once
-      manualFeedRequested = false;
+    if (feedAttempts > 0 && !foodAvailable()) {
 
-      startDispensing("MANUAL - WEB APP");
+      triggerFeedingFault(
+        distance < 0
+          ? "Feeding stopped: Ultrasonic sensor error."
+          : "Feeding stopped: Refill food storage."
+      );
+
+      return;
+    }
+
+    if (automaticFeedCheck() == "READY") {
+
+      startDispensing(true);
     }
   }
 }
 
 // =====================================
-// DISPLAY SENSOR READINGS
+// SERIAL MONITOR DISPLAY
 // =====================================
 
 void displayStatus() {
-
-  // Show Wi-Fi connection and IP with every sensor report
-  Serial.println("----------------------------");
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("WiFi Status: CONNECTED");
-    Serial.print("ESP32 IP Address: ");
-    Serial.println(WiFi.localIP());
-    Serial.print("Status URL: http://");
-    Serial.print(WiFi.localIP());
-    Serial.println("/api/status");
-  } else {
-    Serial.println("WiFi Status: DISCONNECTED");
-    Serial.print("WiFi Status Code: ");
-    Serial.println((int)WiFi.status());
-  }
-
 
   String foodStatus = getFoodStatus(distance);
 
@@ -429,7 +737,29 @@ void displayStatus() {
   Serial.println("PAWSENSE SYSTEM STATUS");
   Serial.println("============================");
 
-  // FOOD BOWL STATUS
+  // WIFI CONNECTION
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WiFi Status: CONNECTED");
+
+    Serial.print("ESP32 IP Address: ");
+    Serial.println(WiFi.localIP());
+
+    Serial.print("Status URL: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/api/status");
+
+  } else {
+
+    Serial.println("WiFi Status: DISCONNECTED");
+
+    Serial.print("WiFi Status Code: ");
+    Serial.println((int)WiFi.status());
+  }
+
+  // FOOD BOWL
+
   Serial.print("Food Bowl: ");
 
   Serial.println(
@@ -440,6 +770,7 @@ void displayStatus() {
   Serial.println(digitalRead(IR_PIN));
 
   // FOOD STORAGE DISTANCE
+
   Serial.print("Storage Distance: ");
 
   if (distance >= 0) {
@@ -452,11 +783,13 @@ void displayStatus() {
     Serial.println("INVALID READING");
   }
 
-  // FOOD STORAGE STATUS
+  // FOOD STORAGE LEVEL
+
   Serial.print("Food Storage: ");
   Serial.println(foodStatus);
 
-  // WATER LEVEL STATUS
+  // WATER LEVEL
+
   Serial.print("Water Level: ");
   Serial.println(getWaterStatus());
 
@@ -464,6 +797,7 @@ void displayStatus() {
   Serial.println(digitalRead(FLOAT_PIN));
 
   // SERVO STATUS
+
   Serial.print("Servo Status: ");
 
   Serial.println(
@@ -471,34 +805,67 @@ void displayStatus() {
   );
 
   // FEEDING MODE
+
   Serial.print("Feeding Mode: ");
 
   Serial.println(
-    automaticMode ? "AUTOMATIC" : "MANUAL - WEB APP"
+    automaticMode
+      ? "AUTOMATIC"
+      : "MANUAL - WEB APP"
   );
+
+  // FEEDING COUNT
 
   Serial.print("Feeding Count: ");
   Serial.println(feedingCount);
 
+  // AUTOMATIC FEEDING ATTEMPTS
+
+  Serial.print("Automatic Attempts: ");
+  Serial.print(feedAttempts);
+  Serial.print("/");
+  Serial.println(MAX_FEED_ATTEMPTS);
+
   Serial.print("Last Feeding Type: ");
   Serial.println(lastFeedingType);
 
+  Serial.print("Last Feeding Result: ");
+  Serial.println(lastFeedResult);
+
+  Serial.print("Feeding Fault: ");
+
+  Serial.println(
+    feedingFault ? "DETECTED" : "NONE"
+  );
+
+  Serial.println("Feeding Cooldown: DISABLED");
+
   // ===================================
-  // SYSTEM NOTIFICATIONS
+  // NOTIFICATIONS
   // ===================================
 
   Serial.println("----------------------------");
   Serial.println("NOTIFICATIONS");
 
-  // Empty food bowl
+  if (feedingFault) {
+
+    Serial.print("CRITICAL ALERT: ");
+    Serial.println(feedingAlert);
+  }
+
   if (bowlEmpty) {
 
     Serial.println(
       "ALERT: Food bowl is empty."
     );
+
+  } else {
+
+    Serial.println(
+      "Food is available in the bowl."
+    );
   }
 
-  // Food storage warnings
   if (foodStatus == "SENSOR ERROR") {
 
     Serial.println(
@@ -518,7 +885,6 @@ void displayStatus() {
     );
   }
 
-  // Water level warning
   if (waterReadingValid && waterLow) {
 
     Serial.println(
@@ -526,14 +892,10 @@ void displayStatus() {
     );
   }
 
-  // Feeding mechanism warning
-  if (!bowlArmed &&
-      bowlEmpty &&
-      emptyReadings >= 3 &&
-      !isDispensing) {
+  if (waitingForFood) {
 
     Serial.println(
-      "WARNING: Check dispensing mechanism."
+      "Checking food bowl after dispensing..."
     );
   }
 
@@ -548,127 +910,454 @@ void displayStatus() {
 }
 
 // =====================================
-// SETUP
+// API AUTHENTICATION
 // =====================================
 
-
-// Web application API
-String feedCheck(bool manual) {
-  if (isDispensing) return "Servo is busy";
-  if (distance < 0) return "Ultrasonic sensor error";
-  if (distance >= EMPTY_THRESHOLD) return "Food storage is empty";
-  if (!manual && (!bowlEmpty || emptyReadings < 3 || digitalRead(IR_PIN) != BOWL_EMPTY_STATE))
-    return "Food bowl is not confirmed empty";
-  if (!manual && !bowlArmed) return "Check previous dispensing cycle";
-  return "READY";
-}
-
 bool authorized() {
-  if (server.authenticate(apiUser, apiPassword)) return true;
+
+  if (server.authenticate(apiUser, apiPassword)) {
+
+    return true;
+  }
+
   server.requestAuthentication();
+
   return false;
 }
 
+// =====================================
+// JSON RESPONSE
+// =====================================
+
 void reply(int code, bool ok, String message) {
-  server.sendHeader("Cache-Control", "no-store");
+
+  server.sendHeader(
+    "Cache-Control",
+    "no-store"
+  );
+
   String json = "{\"success\":";
+
   json += ok ? "true" : "false";
-  json += ",\"message\":\"" + message + "\"}";
-  server.send(code, "application/json", json);
+
+  json += ",\"message\":\"";
+  json += message;
+  json += "\"}";
+
+  server.send(
+    code,
+    "application/json",
+    json
+  );
 }
+
+// =====================================
+// API: LIVE SENSOR STATUS
+// =====================================
 
 void statusAPI() {
-  if (!authorized()) return;
-  String json = "{\"device\":\"PawSense\",\"online\":true";
-  json += String(",\"bowl_status\":\"") + (bowlEmpty ? "EMPTY" : "HAS FOOD") + "\"";
-  json += String(",\"bowl_empty\":") + (bowlEmpty ? "true" : "false");
-  json += String(",\"food_distance\":") + (distance < 0 ? String("null") : String(distance, 2));
-  json += ",\"food_status\":\"" + getFoodStatus(distance) + "\"";
-  json += ",\"water_status\":\"" + getWaterStatus() + "\"";
-  json += ",\"float_state\":" + String(digitalRead(FLOAT_PIN));
-  json += String(",\"servo_status\":\"") + (isDispensing ? "DISPENSING" : "STOPPED") + "\"";
-  json += String(",\"feeding_mode\":\"") + (automaticMode ? "AUTOMATIC" : "MANUAL") + "\"";
-  json += String(",\"automatic_mode\":") + (automaticMode ? "true" : "false");
-  json += ",\"feeding_count\":" + String(feedingCount);
-  json += ",\"last_feeding_type\":\"" + lastFeedingType + "\"";
-  json += ",\"last_feed_result\":\"" + lastFeedResult + "\"";
-  json += ",\"cooldown_remaining\":" + String(0);
-  json += String(",\"can_feed\":") + (feedCheck(true) == "READY" ? "true" : "false");
-  json += ",\"feed_reason\":\"" + feedCheck(true) + "\"";
-  json += ",\"message\":\"" + feedingMessage + "\"}";
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", json);
+
+  if (!authorized()) {
+
+    return;
+  }
+
+  String json =
+      "{\"device\":\"PawSense\",\"online\":true";
+
+  // FOOD BOWL
+
+  json += String(",\"bowl_status\":\"") +
+          (bowlEmpty ? "EMPTY" : "HAS FOOD") +
+          "\"";
+
+  json += String(",\"bowl_empty\":") +
+          (bowlEmpty ? "true" : "false");
+
+  // FOOD STORAGE DISTANCE
+
+  json += String(",\"food_distance\":") +
+          (distance < 0
+            ? String("null")
+            : String(distance, 2));
+
+  // FOOD STORAGE STATUS
+
+  json += ",\"food_status\":\"";
+  json += getFoodStatus(distance);
+  json += "\"";
+
+  // WATER LEVEL STATUS
+
+  json += ",\"water_status\":\"";
+  json += getWaterStatus();
+  json += "\"";
+
+  json += ",\"float_state\":";
+  json += String(digitalRead(FLOAT_PIN));
+
+  // SERVO STATUS
+
+  json += String(",\"servo_status\":\"") +
+          (isDispensing
+            ? "DISPENSING"
+            : "STOPPED") +
+          "\"";
+
+  // FEEDING MODE
+
+  json += String(",\"feeding_mode\":\"") +
+          (automaticMode
+            ? "AUTOMATIC"
+            : "MANUAL") +
+          "\"";
+
+  json += String(",\"automatic_mode\":") +
+          (automaticMode ? "true" : "false");
+
+  // FEEDING COUNT
+
+  json += ",\"feeding_count\":";
+  json += String(feedingCount);
+
+  // AUTOMATIC FEEDING ATTEMPTS
+
+  json += ",\"feed_attempts\":";
+  json += String(feedAttempts);
+
+  json += ",\"max_feed_attempts\":";
+  json += String(MAX_FEED_ATTEMPTS);
+
+  // FEEDING FAULT STATUS
+
+  json += String(",\"feeding_fault\":") +
+          (feedingFault ? "true" : "false");
+
+  json += ",\"feeding_alert\":\"";
+  json += feedingAlert;
+  json += "\"";
+
+  // FOOD SETTLING STATUS
+
+  json += String(",\"waiting_for_food\":") +
+          (waitingForFood ? "true" : "false");
+
+  // LAST FEEDING TYPE
+
+  json += ",\"last_feeding_type\":\"";
+  json += lastFeedingType;
+  json += "\"";
+
+  // LAST FEEDING RESULT
+
+  json += ",\"last_feed_result\":\"";
+  json += lastFeedResult;
+  json += "\"";
+
+  // NO COOLDOWN
+  // Retained for web app compatibility
+
+  json += ",\"cooldown_remaining\":0";
+
+  // MANUAL FEEDING AVAILABILITY
+
+  json += String(",\"can_feed\":") +
+          (manualFeedCheck() == "READY"
+            ? "true"
+            : "false");
+
+  // SYSTEM MESSAGE
+
+  json += ",\"message\":\"";
+  json += feedingMessage;
+  json += "\"";
+
+  json += "}";
+
+  server.sendHeader(
+    "Cache-Control",
+    "no-store"
+  );
+
+  server.send(
+    200,
+    "application/json",
+    json
+  );
 }
+
+// =====================================
+// WEB APPLICATION API
+// =====================================
 
 void setupAPI() {
-  server.on("/", HTTP_GET, [](){ if (authorized()) server.send(200, "text/plain", "PawSense API running"); });
-  server.on("/api/status", HTTP_GET, statusAPI);
-  server.on("/api/feed", HTTP_POST, [](){
-    if (!authorized()) return;
-    
-    distance = getDistance();
-    String condition = feedCheck(true);
-    if (condition != "READY" || manualFeedRequested) {
-      reply(409, false, manualFeedRequested ? String("Command already pending") : condition); return;
+
+  // ROOT ENDPOINT
+
+  server.on("/", HTTP_GET, []() {
+
+    if (authorized()) {
+
+      server.send(
+        200,
+        "text/plain",
+        "PawSense API running"
+      );
     }
+  });
+
+  // SENSOR STATUS ENDPOINT
+
+  server.on(
+    "/api/status",
+    HTTP_GET,
+    statusAPI
+  );
+
+  // ===================================
+  // MANUAL FOOD DISPENSING
+  // ===================================
+
+  server.on("/api/feed", HTTP_POST, []() {
+
+    if (!authorized()) {
+
+      return;
+    }
+
+    if (manualFeedRequested) {
+
+      reply(
+        409,
+        false,
+        "Command already pending"
+      );
+
+      return;
+    }
+
+    distance = getDistance();
+
+    String condition = manualFeedCheck();
+
+    if (condition != "READY") {
+
+      reply(
+        409,
+        false,
+        condition
+      );
+
+      return;
+    }
+
+    // Switch to manual mode automatically
+
     automaticMode = false;
+
     manualFeedRequested = true;
-    reply(202, true, "Manual feeding request accepted; automatic mode disabled");
+
+    reply(
+      202,
+      true,
+      "Manual feeding request accepted"
+    );
   });
-  server.on("/api/mode", HTTP_POST, [](){
-    if (!authorized()) return;
-    String mode = server.arg("mode");
-    if (mode != "automatic" && mode != "manual") { reply(400, false, "Invalid mode"); return; }
-    automaticMode = mode == "automatic";
-    manualFeedRequested = false;
-    reply(200, true, automaticMode ? "Automatic feeding enabled" : "Manual feeding enabled");
-  });
-  server.on("/api/stop", HTTP_POST, [](){
-    if (!authorized()) return;
+
+  // ===================================
+  // CHANGE FEEDING MODE
+  // ===================================
+
+  
+server.on("/api/mode", HTTP_POST, []() {
+
+  if (!authorized()) {
+    return;
+  }
+
+  String mode = server.arg("mode");
+
+  mode.toLowerCase();
+
+  if (mode != "automatic" &&
+      mode != "manual") {
+
+    reply(400, false, "Invalid feeding mode");
+    return;
+  }
+
+  if (isDispensing || waitingForFood) {
+
+    reply(409, false, "Wait for current feeding cycle");
+    return;
+  }
+
+  manualFeedRequested = false;
+
+  if (mode == "automatic") {
+
+    // Reset fault after owner inspection
+    if (feedingFault) {
+
+      resetFeedingFault();
+
+      Serial.println("Feeding fault reset by owner.");
+    }
+
+    automaticMode = true;
+
+    emptyReadings = 0;
+    fullReadings = 0;
+
+    feedingMessage = "Automatic feeding enabled";
+
+    Serial.println("MODE CHANGED: AUTOMATIC");
+
+  } else {
+
     automaticMode = false;
+
+    feedingMessage = "Manual feeding enabled";
+
+    Serial.println("MODE CHANGED: MANUAL");
+  }
+
+  reply(200, true, feedingMessage);
+});
+
+
+  // ===================================
+  // DISABLE AUTOMATIC FEEDING
+  // ===================================
+
+  server.on("/api/stop", HTTP_POST, []() {
+
+    if (!authorized()) {
+
+      return;
+    }
+
+    automaticMode = false;
+
     manualFeedRequested = false;
+
+    waitingForFood = false;
+
     feederServo.writeMicroseconds(SERVO_STOP);
-    reply(200, true, "Automatic feeding disabled; servo stopped");
+
+    isDispensing = false;
+
+    feedingMessage =
+        "Automatic feeding disabled";
+
+    reply(
+      200,
+      true,
+      "Automatic feeding disabled; servo stopped"
+    );
   });
+
+  // ===================================
+  // INVALID ENDPOINT
+  // ===================================
+
+  server.onNotFound([]() {
+
+    reply(
+      404,
+      false,
+      "API endpoint not found"
+    );
+  });
+
   server.begin();
+
+  Serial.println("PawSense API started.");
 }
 
+// =====================================
+// WIFI CONNECTION
+// =====================================
+
 void maintainWiFi() {
+
   if (WiFi.status() == WL_CONNECTED) {
+
     if (!wifiReported) {
+
       wifiReported = true;
-      Serial.print("ESP32 IP Address: "); Serial.println(WiFi.localIP());
-      Serial.print("Status URL: http://"); Serial.print(WiFi.localIP()); Serial.println("/api/status");
+
+      Serial.println("============================");
+
+      Serial.println("WiFi Connected!");
+
+      Serial.print("ESP32 IP Address: ");
+      Serial.println(WiFi.localIP());
+
+      Serial.print("Status URL: http://");
+      Serial.print(WiFi.localIP());
+      Serial.println("/api/status");
+
+      Serial.println("============================");
     }
+
   } else {
+
     wifiReported = false;
+
+    // Disable automatic feeding
+    // when disconnected.
+
     automaticMode = false;
+
     manualFeedRequested = false;
+
+    // Attempt reconnect every 15 seconds
+
+    if (millis() - lastWiFiAttempt >= 15000) {
+
+      lastWiFiAttempt = millis();
+
+      Serial.println(
+        "Reconnecting to WiFi..."
+      );
+
+      WiFi.reconnect();
+    }
   }
 }
+
+// =====================================
+// SETUP
+// =====================================
 
 void setup() {
 
   Serial.begin(115200);
 
-  // Sensor pin configuration
+  // SENSOR PIN CONFIGURATION
+
   pinMode(IR_PIN, INPUT);
+
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
 
-  // Float switch internal pull-up
   pinMode(FLOAT_PIN, INPUT_PULLUP);
 
   digitalWrite(TRIG_PIN, LOW);
 
-  // Initialize continuous rotation servo
+  // SERVO INITIALIZATION
+
   feederServo.setPeriodHertz(50);
 
   feederServo.attach(
-    SERVO_PIN, 1000, 2000
+    SERVO_PIN,
+    1000,
+    2000
   );
 
-  // Stop servo during startup
+  // Keep servo stopped during startup
+
   feederServo.writeMicroseconds(SERVO_STOP);
 
   delay(1000);
@@ -678,17 +1367,41 @@ void setup() {
   Serial.println("============================");
 
   Serial.println("System initialized!");
+
   Serial.println("IR Sensor: GPIO 23");
+
   Serial.println("Ultrasonic TRIG: GPIO 22");
+
   Serial.println("Ultrasonic ECHO: GPIO 21");
+
   Serial.println("Servo Motor: GPIO 19");
+
   Serial.println("Float Switch: GPIO 17");
 
   Serial.println("Water Monitoring: ENABLED");
+
+  Serial.println("Feeding Cooldown: DISABLED");
+
+  Serial.println("Automatic Retry: ENABLED");
+
+  Serial.println("Maximum Feeding Attempts: 3");
+
+  Serial.println("Default Feeding Mode: MANUAL");
+
+  // CONNECT TO WIFI
+
   WiFi.mode(WIFI_STA);
+
   WiFi.setAutoReconnect(true);
+
   WiFi.begin(ssid, password);
+
+  lastWiFiAttempt = millis();
+
   Serial.println("Connecting to WiFi...");
+
+  // START API SERVER
+
   setupAPI();
 
   Serial.println("============================");
@@ -702,7 +1415,10 @@ void loop() {
 
   unsigned long currentTime = millis();
 
-  // Stop servo after 2 seconds
+  // ===================================
+  // SERVO ROTATION CONTROL
+  // ===================================
+
   if (isDispensing) {
 
     if (currentTime - dispenseStartTime
@@ -711,38 +1427,60 @@ void loop() {
       stopDispensing();
     }
 
-    // Avoid blocking sensor reads while
-    // the servo is actively rotating
+    // Avoid blocking network or sensor reads
+    // during the two-second motor rotation.
+
     return;
   }
 
+  // ===================================
+  // WIFI CONNECTION
+  // ===================================
+
   maintainWiFi();
 
-  // Read sensors every second
+  // ===================================
+  // SENSOR MONITORING
+  // ===================================
+
   if (currentTime - lastSensorTime
       >= SENSOR_INTERVAL) {
 
     lastSensorTime = currentTime;
 
-    // Read sensors
     readSensors();
 
-    // Display current conditions
-    displayStatus();
+    // Ignore bowl confirmation readings
+    // until the food has settled.
 
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    server.handleClient();
-    if (manualFeedRequested) {
-      distance = getDistance();
-      String condition = feedCheck(true);
-      if (condition != "READY") {
-        manualFeedRequested = false;
-        lastFeedResult = "BLOCKED";
-        feedingMessage = condition;
-      }
+    if (waitingForFood &&
+        millis() - settleStartTime < SETTLE_TIME) {
+
+      emptyReadings = 0;
+      fullReadings = 0;
     }
-    handleFeeding();
-  }
-}
 
+    displayStatus();
+  }
+
+  // ===================================
+  // WEB APPLICATION COMMANDS
+  // ===================================
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    server.handleClient();
+  }
+
+  // ===================================
+  // CHECK PREVIOUS DISPENSING ATTEMPT
+  // ===================================
+
+  checkAfterDispensing();
+
+  // ===================================
+  // AUTOMATIC OR MANUAL FEEDING
+  // ===================================
+
+  handleFeeding();
+}

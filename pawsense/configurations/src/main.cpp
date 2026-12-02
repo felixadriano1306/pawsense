@@ -1,164 +1,649 @@
-#define BLYNK_TEMPLATE_ID   "YOUR_TEMPLATE_ID"
-#define BLYNK_TEMPLATE_NAME "PawSense"
-#define BLYNK_AUTH_TOKEN    "YOUR_BLYNK_AUTH_TOKEN"
 
-#include <WiFi.h>
-#include <BlynkSimpleEsp32.h>
 #include <ESP32Servo.h>
 
-char ssid[] = "YOUR_WIFI_SSID";
-char pass[] = "YOUR_WIFI_PASSWORD";
+// =====================================
+// PAWSENSE SMART PET CARE STATION
+// =====================================
 
-// --- Sensor Pins ---
-const int TURBIDITY_PIN    = 34; // Analog ADC (via 5V->3.3V divider)
-const int FLOAT_SWITCH_PIN = 27; // Digital reservoir float switch
-const int PET_TRIG_PIN     = 5;  // Ultrasonic 1 (Pet detection)
-const int PET_ECHO_PIN     = 18; // Via 5V->3.3V divider
-const int BOWL_IR_PIN      = 19; // Digital IR obstacle sensor
-const int HOPPER_TRIG_PIN  = 21; // Ultrasonic 2 (Hopper food level)
-const int HOPPER_ECHO_PIN  = 22; // Via 5V->3.3V divider
+// PIN CONFIGURATION
+#define IR_PIN 23
+#define TRIG_PIN 22
+#define ECHO_PIN 21
+#define SERVO_PIN 19
+#define FLOAT_PIN 17
 
-// --- Actuator & Camera Trigger Pins ---
-const int PUMP_PWM_PIN     = 25; // To IRF520 MOSFET driver
-const int UVC_RELAY_PIN    = 26; // To 5V relay module
-const int VALVE_SERVO_PIN  = 32; // Standard 180-deg servo (3-way valve)
-const int FEED_SERVO_PIN   = 33; // 360-deg continuous-rotation servo
-const int CAM_TRIGGER_PIN  = 14; // Hardware snapshot trigger to ESP32-CAM
+Servo feederServo;
 
-Servo valveServo;
-Servo feedServo;
-BlynkTimer timer;
+// =====================================
+// SENSOR CONFIGURATION
+// =====================================
 
-int turbidityLimit = 120;      // NTU threshold for automated flush
-int portionRunMs   = 2500;     // Calibrated 360-deg servo run time
-int visitCount     = 0;
-unsigned long drinkSeconds = 0;
-bool petPresent    = false;
+// IR sensor polarity
+const int BOWL_EMPTY_STATE = HIGH;
 
-long readUltrasonicCm(int trigPin, int echoPin) {
-  digitalWrite(trigPin, LOW);
+// Float switch polarity
+const int WATER_LOW_STATE = HIGH;
+
+// Ultrasonic thresholds (cm)
+const float FULL_THRESHOLD = 5.0;
+const float MODERATE_THRESHOLD = 7.0;
+const float LOW_THRESHOLD = 9.0;
+const float EMPTY_THRESHOLD = 10.0;
+
+// =====================================
+// SERVO CONFIGURATION
+// =====================================
+
+// Maximum counterclockwise rotation
+const int SERVO_LEFT = 1000;
+
+// Neutral stop
+const int SERVO_STOP = 1500;
+
+// Rotate for 2 seconds
+const unsigned long DISPENSE_TIME = 2000;
+
+// Testing cooldown: 30 seconds
+const unsigned long FEED_COOLDOWN = 30000;
+
+// Sensor reading interval: 1 second
+const unsigned long SENSOR_INTERVAL = 1000;
+
+// =====================================
+// FEEDING MODE
+// =====================================
+
+// false = Manual through future web app
+// true  = Automatic sensor-based feeding
+
+bool automaticMode = false;
+
+// Future web application command
+bool manualFeedRequested = false;
+
+// =====================================
+// SYSTEM VARIABLES
+// =====================================
+
+unsigned long lastSensorTime = 0;
+unsigned long lastFeedTime = 0;
+unsigned long dispenseStartTime = 0;
+
+bool isDispensing = false;
+bool hasFed = false;
+bool bowlEmpty = false;
+bool waterLow = false;
+bool bowlArmed = true;
+
+float distance = -1;
+
+int feedingCount = 0;
+int emptyReadings = 0;
+int fullReadings = 0;
+
+// Float switch filtering
+int lastFloatState = -1;
+int floatStableReadings = 0;
+
+bool waterReadingValid = false;
+
+String lastFeedingType = "NONE";
+
+// =====================================
+// ULTRASONIC SENSOR
+// =====================================
+
+float getDistance() {
+
+  digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
-  digitalWrite(trigPin, HIGH);
+
+  digitalWrite(TRIG_PIN, HIGH);
   delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
-  long duration = pulseIn(echoPin, HIGH, 25000);
-  return (duration == 0) ? 999 : (duration * 0.034 / 2);
-}
 
-void triggerCamSnapshot() {
-  digitalWrite(CAM_TRIGGER_PIN, HIGH);
-  delay(150);
-  digitalWrite(CAM_TRIGGER_PIN, LOW);
-}
+  digitalWrite(TRIG_PIN, LOW);
 
-void executeFlushCycle() {
-  analogWrite(PUMP_PWM_PIN, 0);
-  delay(300);
-  valveServo.write(90); // Divert to waste reservoir
-  delay(600);
-  analogWrite(PUMP_PWM_PIN, 255); // Pump dirty water out
-  delay(6000);
-  analogWrite(PUMP_PWM_PIN, 0);
-  delay(300);
-  valveServo.write(0);  // Return to drinking mode
-  delay(600);
-  Blynk.logEvent("high_turbidity_detected", "HIGH TURBIDITY DETECTED: Auto-flush complete.");
-  Blynk.logEvent("refill_clean_water", "REFILL CLEAN WATER: Reservoir drained after flush.");
-}
+  unsigned long duration =
+      pulseIn(ECHO_PIN, HIGH, 30000);
 
-void dispensePortion() {
-  bool foodInBowl = (digitalRead(BOWL_IR_PIN) == LOW);
-  if (foodInBowl) {
-    return; // Skip feeding if bowl still has food
+  // No ultrasonic response
+  if (duration == 0) {
+    return -1;
   }
-  feedServo.write(180); // Rotate 360-deg dispenser
-  delay(portionRunMs);
-  feedServo.write(90);  // Stop continuous servo
-  delay(400);
 
-  triggerCamSnapshot();
-  bool dispensedOk = (digitalRead(BOWL_IR_PIN) == LOW);
-  if (!dispensedOk) {
-    Blynk.logEvent("food_not_dispensed", "FOOD NOT DISPENSED: Check hopper for jam.");
+  float measuredDistance =
+      duration * 0.0343 / 2.0;
+
+  // Invalid measurement
+  if (measuredDistance < 2 ||
+      measuredDistance > 400) {
+    return -1;
+  }
+
+  return measuredDistance;
+}
+
+// =====================================
+// FOOD STORAGE CLASSIFICATION
+// =====================================
+
+String getFoodStatus(float dist) {
+
+  if (dist < 0) {
+    return "SENSOR ERROR";
+  }
+
+  if (dist <= FULL_THRESHOLD) {
+    return "FULL";
+  }
+
+  else if (dist <= MODERATE_THRESHOLD) {
+    return "MODERATE";
+  }
+
+  else if (dist <= LOW_THRESHOLD) {
+    return "LOW";
+  }
+
+  else if (dist < EMPTY_THRESHOLD) {
+    return "LOW - NEARLY EMPTY";
+  }
+
+  else {
+    return "EMPTY";
   }
 }
 
-// Blynk App Manual Controls
-BLYNK_WRITE(V5) { if (param.asInt() == 1) executeFlushCycle(); }
-BLYNK_WRITE(V9) { if (param.asInt() == 1) dispensePortion(); }
-BLYNK_WRITE(V10) { portionRunMs = param.asInt(); }
+// =====================================
+// WATER LEVEL CLASSIFICATION
+// =====================================
 
-void monitorSystem() {
-  // 1. Eye-Safety Optical Interlock (< 30 cm)
-  long petDist = readUltrasonicCm(PET_TRIG_PIN, PET_ECHO_PIN);
-  bool nearNow = (petDist < 30);
+String getWaterStatus() {
 
-  if (nearNow) {
-    digitalWrite(UVC_RELAY_PIN, LOW);  // Cut UV-C immediately
-    analogWrite(PUMP_PWM_PIN, 240);    // Ramp up drinking flow
-    drinkSeconds++;
-    if (!petPresent) {
-      visitCount++;
-      triggerCamSnapshot();
+  if (!waterReadingValid) {
+    return "CHECKING WATER LEVEL";
+  }
+
+  if (waterLow) {
+    return "LOW - REFILL WATER";
+  }
+
+  return "SUFFICIENT";
+}
+
+// =====================================
+// READ ALL SENSORS
+// =====================================
+
+void readSensors() {
+
+  // IR food bowl sensor
+  int irState = digitalRead(IR_PIN);
+
+  bowlEmpty =
+      (irState == BOWL_EMPTY_STATE);
+
+  // Ultrasonic food storage
+  distance = getDistance();
+
+  // Float switch water level
+  int floatState = digitalRead(FLOAT_PIN);
+
+  // Confirm float state for 3 readings
+  if (floatState == lastFloatState) {
+
+    if (floatStableReadings < 3) {
+      floatStableReadings++;
     }
+
   } else {
-    digitalWrite(UVC_RELAY_PIN, HIGH); // Safe to sterilize
-    analogWrite(PUMP_PWM_PIN, 130);    // Gentle circulation
-  }
-  petPresent = nearNow;
 
-  // 2. Water Quality & Level
-  int rawTurb = analogRead(TURBIDITY_PIN);
-  int ntu = map(rawTurb, 0, 4095, 300, 0);
-  int purityPct = constrain(map(ntu, 0, 200, 100, 0), 0, 100);
-  bool waterOk = (digitalRead(FLOAT_SWITCH_PIN) == HIGH);
-
-  if (ntu > turbidityLimit && waterOk) {
-    executeFlushCycle();
+    lastFloatState = floatState;
+    floatStableReadings = 1;
   }
 
-  // 3. Hopper Level & Bowl IR
-  long hopperDist = readUltrasonicCm(HOPPER_TRIG_PIN, HOPPER_ECHO_PIN);
-  int hopperPct = constrain(map(hopperDist, 20, 4, 0, 100), 0, 100);
-  bool bowlHasFood = (digitalRead(BOWL_IR_PIN) == LOW);
+  if (floatStableReadings >= 3) {
 
-  if (hopperPct <= 20) {
-    Blynk.logEvent("refill_food", "REFILL FOOD: Feeder hopper is running low.");
+    waterLow =
+        (floatState == WATER_LOW_STATE);
+
+    waterReadingValid = true;
   }
 
-  // 4. Sync Virtual Pins V0–V13 to Blynk Web & Mobile App
-  Blynk.virtualWrite(V0, purityPct);
-  Blynk.virtualWrite(V1, ntu);
-  Blynk.virtualWrite(V2, waterOk ? 1 : 0);
-  Blynk.virtualWrite(V3, petPresent ? 1 : 0);
-  Blynk.virtualWrite(V7, hopperPct);
-  Blynk.virtualWrite(V8, bowlHasFood ? 1 : 0);
-  Blynk.virtualWrite(V12, visitCount);
-  Blynk.virtualWrite(V13, drinkSeconds);
+  // ===================================
+  // CONFIRM FOOD BOWL STATUS
+  // ===================================
+
+  if (bowlEmpty) {
+
+    if (emptyReadings < 3) {
+      emptyReadings++;
+    }
+
+    fullReadings = 0;
+
+  } else {
+
+    emptyReadings = 0;
+
+    if (fullReadings < 3) {
+      fullReadings++;
+    }
+
+    // Allow next automatic feeding only
+    // after food has been detected
+    if (fullReadings >= 3) {
+      bowlArmed = true;
+    }
+  }
 }
+
+// =====================================
+// CHECK FEEDING COOLDOWN
+// =====================================
+
+bool cooldownFinished() {
+
+  if (!hasFed) {
+    return true;
+  }
+
+  return millis() - lastFeedTime
+         >= FEED_COOLDOWN;
+}
+
+// =====================================
+// START FOOD DISPENSING
+// =====================================
+
+void startDispensing(String feedingType) {
+
+  // Prevent overlapping operations
+  if (isDispensing) {
+    return;
+  }
+
+  // Check ultrasonic sensor
+  if (distance < 0) {
+
+    Serial.println(
+      "BLOCKED: Ultrasonic sensor error."
+    );
+
+    return;
+  }
+
+  // Check food storage
+  if (distance >= EMPTY_THRESHOLD) {
+
+    Serial.println(
+      "BLOCKED: Food storage is empty."
+    );
+
+    return;
+  }
+
+  // Confirm empty food bowl
+  if (!bowlEmpty || emptyReadings < 3) {
+
+    Serial.println(
+      "BLOCKED: Bowl is not confirmed empty."
+    );
+
+    return;
+  }
+
+  // Prevent repeated feeding
+  if (!bowlArmed) {
+
+    Serial.println(
+      "BLOCKED: Check food bowl or mechanism."
+    );
+
+    return;
+  }
+
+  // Check feeding cooldown
+  if (!cooldownFinished()) {
+
+    Serial.println(
+      "BLOCKED: Feeding cooldown active."
+    );
+
+    return;
+  }
+
+  // ===================================
+  // ALL FEEDING REQUIREMENTS MET
+  // ===================================
+
+  lastFeedingType = feedingType;
+
+  Serial.println("======================");
+
+  Serial.print("Feeding Type: ");
+  Serial.println(feedingType);
+
+  Serial.println(
+    "All feeding requirements met."
+  );
+
+  Serial.println(
+    "Turning LEFT at MAXIMUM speed"
+  );
+
+  // Rotate servo counterclockwise
+  feederServo.writeMicroseconds(SERVO_LEFT);
+
+  dispenseStartTime = millis();
+
+  isDispensing = true;
+  bowlArmed = false;
+
+  // Reset bowl confirmation counters
+  emptyReadings = 0;
+  fullReadings = 0;
+
+  Serial.println("======================");
+}
+
+// =====================================
+// STOP FOOD DISPENSING
+// =====================================
+
+void stopDispensing() {
+
+  // Neutral stop
+  feederServo.writeMicroseconds(SERVO_STOP);
+
+  isDispensing = false;
+  hasFed = true;
+
+  lastFeedTime = millis();
+
+  feedingCount++;
+
+  Serial.println("======================");
+  Serial.println("STOP");
+  Serial.println("Dispensing cycle completed.");
+
+  Serial.print("Total Feeding Cycles: ");
+  Serial.println(feedingCount);
+
+  Serial.println("======================");
+}
+
+// =====================================
+// AUTOMATIC AND MANUAL FEEDING LOGIC
+// =====================================
+
+void handleFeeding() {
+
+  if (isDispensing) {
+    return;
+  }
+
+  // AUTOMATIC MODE
+  if (automaticMode) {
+
+    manualFeedRequested = false;
+
+    bool foodAvailable =
+        distance >= 0 &&
+        distance < EMPTY_THRESHOLD;
+
+    if (bowlEmpty &&
+        emptyReadings >= 3 &&
+        foodAvailable &&
+        bowlArmed &&
+        cooldownFinished()) {
+
+      startDispensing("AUTOMATIC");
+    }
+  }
+
+  // MANUAL MODE
+  // Future web application control
+  else {
+
+    if (manualFeedRequested) {
+
+      // Consume command only once
+      manualFeedRequested = false;
+
+      startDispensing("MANUAL - WEB APP");
+    }
+  }
+}
+
+// =====================================
+// DISPLAY SENSOR READINGS
+// =====================================
+
+void displayStatus() {
+
+  String foodStatus = getFoodStatus(distance);
+
+  Serial.println();
+  Serial.println("============================");
+  Serial.println("PAWSENSE SYSTEM STATUS");
+  Serial.println("============================");
+
+  // FOOD BOWL STATUS
+  Serial.print("Food Bowl: ");
+
+  Serial.println(
+    bowlEmpty ? "EMPTY" : "FOOD DETECTED"
+  );
+
+  Serial.print("IR State: ");
+  Serial.println(digitalRead(IR_PIN));
+
+  // FOOD STORAGE DISTANCE
+  Serial.print("Storage Distance: ");
+
+  if (distance >= 0) {
+
+    Serial.print(distance, 2);
+    Serial.println(" cm");
+
+  } else {
+
+    Serial.println("INVALID READING");
+  }
+
+  // FOOD STORAGE STATUS
+  Serial.print("Food Storage: ");
+  Serial.println(foodStatus);
+
+  // WATER LEVEL STATUS
+  Serial.print("Water Level: ");
+  Serial.println(getWaterStatus());
+
+  Serial.print("Float Switch State: ");
+  Serial.println(digitalRead(FLOAT_PIN));
+
+  // SERVO STATUS
+  Serial.print("Servo Status: ");
+
+  Serial.println(
+    isDispensing ? "ROTATING LEFT" : "STOPPED"
+  );
+
+  // FEEDING MODE
+  Serial.print("Feeding Mode: ");
+
+  Serial.println(
+    automaticMode ? "AUTOMATIC" : "MANUAL - WEB APP"
+  );
+
+  Serial.print("Feeding Count: ");
+  Serial.println(feedingCount);
+
+  Serial.print("Last Feeding Type: ");
+  Serial.println(lastFeedingType);
+
+  // ===================================
+  // SYSTEM NOTIFICATIONS
+  // ===================================
+
+  Serial.println("----------------------------");
+  Serial.println("NOTIFICATIONS");
+
+  // Empty food bowl
+  if (bowlEmpty) {
+
+    Serial.println(
+      "ALERT: Food bowl is empty."
+    );
+  }
+
+  // Food storage warnings
+  if (foodStatus == "SENSOR ERROR") {
+
+    Serial.println(
+      "ALERT: Check ultrasonic sensor."
+    );
+
+  } else if (foodStatus == "EMPTY") {
+
+    Serial.println(
+      "ALERT: Refill food storage!"
+    );
+
+  } else if (distance > MODERATE_THRESHOLD) {
+
+    Serial.println(
+      "WARNING: Food storage is low."
+    );
+  }
+
+  // Water level warning
+  if (waterReadingValid && waterLow) {
+
+    Serial.println(
+      "ALERT: Refill water container!"
+    );
+  }
+
+  // Feeding mechanism warning
+  if (!bowlArmed &&
+      bowlEmpty &&
+      emptyReadings >= 3 &&
+      !isDispensing) {
+
+    Serial.println(
+      "WARNING: Check dispensing mechanism."
+    );
+  }
+
+  // Feeding cooldown
+  if (!cooldownFinished()) {
+
+    unsigned long elapsed =
+        millis() - lastFeedTime;
+
+    unsigned long remaining =
+        elapsed < FEED_COOLDOWN
+        ? (FEED_COOLDOWN - elapsed + 999) / 1000
+        : 0;
+
+    Serial.print("Feeding Cooldown: ");
+    Serial.print(remaining);
+    Serial.println(" seconds");
+  }
+
+  if (!automaticMode) {
+
+    Serial.println(
+      "Waiting for web application command."
+    );
+  }
+
+  Serial.println("============================");
+}
+
+// =====================================
+// SETUP
+// =====================================
 
 void setup() {
+
   Serial.begin(115200);
-  pinMode(FLOAT_SWITCH_PIN, INPUT_PULLUP);
-  pinMode(PET_TRIG_PIN, OUTPUT);
-  pinMode(PET_ECHO_PIN, INPUT);
-  pinMode(BOWL_IR_PIN, INPUT);
-  pinMode(HOPPER_TRIG_PIN, OUTPUT);
-  pinMode(HOPPER_ECHO_PIN, INPUT);
-  pinMode(PUMP_PWM_PIN, OUTPUT);
-  pinMode(UVC_RELAY_PIN, OUTPUT);
-  pinMode(CAM_TRIGGER_PIN, OUTPUT);
 
-  valveServo.attach(VALVE_SERVO_PIN);
-  valveServo.write(0);
-  feedServo.attach(FEED_SERVO_PIN);
-  feedServo.write(90);
+  // Sensor pin configuration
+  pinMode(IR_PIN, INPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
 
-  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
-  timer.setInterval(1000L, monitorSystem);
+  // Float switch internal pull-up
+  pinMode(FLOAT_PIN, INPUT_PULLUP);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Initialize continuous rotation servo
+  feederServo.setPeriodHertz(50);
+
+  feederServo.attach(
+    SERVO_PIN, 1000, 2000
+  );
+
+  // Stop servo during startup
+  feederServo.writeMicroseconds(SERVO_STOP);
+
+  delay(1000);
+
+  Serial.println("============================");
+  Serial.println("PAWSENSE SMART CARE STATION");
+  Serial.println("============================");
+
+  Serial.println("System initialized!");
+  Serial.println("IR Sensor: GPIO 23");
+  Serial.println("Ultrasonic TRIG: GPIO 22");
+  Serial.println("Ultrasonic ECHO: GPIO 21");
+  Serial.println("Servo Motor: GPIO 19");
+  Serial.println("Float Switch: GPIO 17");
+
+  Serial.println("Water Monitoring: ENABLED");
+
+  Serial.println("============================");
 }
 
+// =====================================
+// MAIN LOOP
+// =====================================
+
 void loop() {
-  Blynk.run();
-  timer.run();
+
+  unsigned long currentTime = millis();
+
+  // Stop servo after 2 seconds
+  if (isDispensing) {
+
+    if (currentTime - dispenseStartTime
+        >= DISPENSE_TIME) {
+
+      stopDispensing();
+    }
+
+    // Avoid blocking sensor reads while
+    // the servo is actively rotating
+    return;
+  }
+
+  // Read sensors every second
+  if (currentTime - lastSensorTime
+      >= SENSOR_INTERVAL) {
+
+    lastSensorTime = currentTime;
+
+    // Read sensors
+    readSensors();
+
+    // Display current conditions
+    displayStatus();
+
+    // Process automatic/manual feeding
+    handleFeeding();
+  }
 }
